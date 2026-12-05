@@ -3,6 +3,7 @@
     <item type="id" name="navigate_back" />
     <item type="id" name="route_switch" />
     <item type="id" name="game_switch" />
+    <item type="id" name="le_only_switch" />
     <item type="id" name="restart_scope" />
     <item type="id" name="reconnect_x4" />
     <item type="id" name="bluetooth_settings" />

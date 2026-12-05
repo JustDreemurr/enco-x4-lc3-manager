@@ -4,7 +4,7 @@
 
 ## 功能检测
 
-实测固件为 `PJZ110_17.0.0.103(CN01)`。模块不检查固件版本，而是在蓝牙进程中逐项绑定所需的类、方法和字段。`route`（AOSP 蓝牙路由入口）和 `dualMode`（OPLUS 双模判断）是 X4 路由的必需项，缺少任一项时路由不启用。`wear`、`whitelist`、`gameExit`、`gameVnd` 缺失时只停用对应功能。绑定结果写在 `dumpsys bluetooth_manager` 的 `Encore features:` 行，值为 `ok`、`pending`（蓝牙服务尚未就绪）或 `missing:<缺少的成员>`。必需项缺失时，转储仍会输出版本、`Encore features:` 和最近事件。
+实测固件为 `PJZ110_17.0.0.103(CN01)`。模块不检查固件版本，而是在蓝牙进程中逐项绑定所需的类、方法和字段。`route`（AOSP 蓝牙路由入口）和 `dualMode`（OPLUS 双模判断）是 X4 路由的必需项，缺少任一项时路由不启用。`wear`、`whitelist`、`gameExit`、`gameVnd`、`leOnly`、`connectLe` 缺失时只停用对应功能。`leOnly` 生效时转储出现 `Encore LE-only: Allowed LE Audio only for <地址后两段> (<名称>)`。绑定结果写在 `dumpsys bluetooth_manager` 的 `Encore features:` 行，值为 `ok`、`pending`（蓝牙服务尚未就绪）或 `missing:<缺少的成员>`。必需项缺失时，转储仍会输出版本、`Encore features:` 和最近事件。`Encore hooks:` 行给出当前生效的 hook 数（`active`，不含调试追踪）和调试版的追踪 hook 数（`traces`），诊断页的「功能适配」每次检测时读取 `active` 显示。诊断页和蓝牙进程日志不再标注固件是否实测。
 
 ## 路由与低延迟
 
@@ -12,7 +12,7 @@
 
 退出白名单游戏时，模块让 `LowLatencyState.processExitLowLatency` 跳过撤下 LE Audio 和恢复经典蓝牙的分支，编码配置仍由系统恢复，生效时转储出现 `Encore event: Kept X4 on LE Audio while leaving game low latency`。一加 13 实测退出后 X4 始终是活动 LE Audio 设备，配置场景回到 `MEDIA`。
 
-在 Encore 中启用 `Game_Vnd` 后，模块会在 X4 重连时调用固件的 WALT 入口，请求高通低延迟配置。手机侧使用 `setGameMode(false, true)`，X4 的经典蓝牙连接就绪后，模块通过系统 Smart Audio 接口向这副耳机发送 WALT 通知。关闭开关或 X4 失去路由时，模块会请求恢复两端状态。关闭开关并重连可重新协商普通 LE Audio。ColorOS 全局游戏态、`GCP_TX` 和 `AudioGameMode` 由系统控制。
+在 Encore 中启用 `Game_Vnd` 后，模块会在 X4 重连时调用固件的 WALT 入口，请求高通低延迟配置。手机侧使用 `setGameMode(false, true)`，X4 的经典蓝牙连接就绪后，模块通过系统 Smart Audio 接口向这副耳机发送 WALT 通知。关闭开关或 X4 失去路由时，模块会请求恢复两端状态。关闭开关并重连可重新协商普通 LE Audio。请求 WALT 时，模块同时按高通平台 `OplusBluetoothLeaLowLatency.setLeAudioCodecConfig` 的做法，广播 LC3 `GCP_TX` 编码配置（`qti.intent.bluetooth.action.UPDATE_CODEC_CONFIG`），并设置 `AudioGameMode=2`。释放时如果系统不在游戏态，就恢复为 `MEDIA_TX` 和 `AudioGameMode=0`；系统在游戏态时交给系统处理。结果写在转储的 `Encore Game_Vnd codec:` 行。ColorOS 全局游戏态由系统控制。
 
 一加 13 双耳串流实测如下。管理器的「实时链路」会显示当前连接的实际协商值。
 
@@ -44,6 +44,10 @@ ColorOS 蓝牙原生库在 X4 连接时检查耳机是否支持双模，并读�
 管理器通过 Root Shell 运行只读脚本采集检测数据，脚本的标准输入接到 `/dev/null`，避免子命令读走 Shell 的输入。导出时用系统文件选择器（`ACTION_CREATE_DOCUMENT`）保存 zip，写入前把完整蓝牙地址替换为只保留后两段。
 
 在这台手机上，`ActiveDeviceManager` 的 `mA2dpActiveDevice` 和 `mLeAudioActiveDevice` 可以同时指向 X4。系统在 X4 走 LE Audio 后重新激活 A2DP 时，LE 的记录不会被清除，所以只看 LE 段的活动设备会误判路由。管理器按以下顺序判断实际输出：LE 组为 `STREAMING` 时是 LE Audio；A2DP `mIsPlaying` 为真时是 A2DP；都不在播放时，以 `handleA2dpActiveDeviceChanged` / `handleLeAudioActiveDeviceChanged` 历史中最后一次非空激活为准。
+
+## 连接时直接选 LE Audio
+
+ColorOS 在三处为双模耳机选择 LE Audio 还是经典蓝牙，非游戏态时都选经典蓝牙：LE Audio 连上时（`OplusActiveDeviceManagerExtImpl.oplusHandleLeaConnected`）、其他设备 ACL 断开时（`trySetLeAudioActiveDeviceWhenDualModeNeeded`），以及耳机的另一路连接释放或其他应用查询时（`OplusDualModeManagerImpl.needLeaActive`）。三处都先对候选设备调用 `isDualConnectionNeeded`，再调用 `isUltraGameMode`。路由接管开启时，模块在这三个函数内、且最近一次双连接检查针对 X4 时，让 `isUltraGameMode` 返回真，固件走自己的 LE Audio 分支，仍保留 SCO / CIS 占用和佩戴检查，不再先激活 A2DP 再由模块切回。三个函数已去优化。生效时转储出现 `Encore connect LE: Chose LE Audio for X4 in <函数名>`，`needLeaActive` 同样的结果最多每 10 秒记录一次。
 
 ## 佩戴检测导致的回落
 

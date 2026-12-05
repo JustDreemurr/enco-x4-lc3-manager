@@ -9,6 +9,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -44,10 +45,16 @@ final class Diagnostics {
     record Environment(String appVersion, Lsposed lsposed, int pid, boolean routeEnabled, boolean gameVnd,
             String sceneLock) {}
 
-    record Result(List<Check> checks, Map<String, String> files, String time, Requirements requirements) {}
+    /** binaries holds firmware files copied as is; they are empty outside debug exports. */
+    record Result(List<Check> checks, Map<String, String> files, Map<String, byte[]> binaries, String time,
+            Requirements requirements) {}
 
     private static final String SECTION = "=== ";
     private static final String FILE_PREFIX = "file:";
+    private static final String BINARY_PREFIX = "b64:";
+    private static final String BLUETOOTH_APK = "/system/app/Bluetooth/Bluetooth.apk";
+    private static final List<String> FIRMWARE_FILES = List.of(
+            "/system_ext/framework/oplus_bluetooth_common_ext.jar", "/system_ext/framework/soc_bluetooth_ext.jar");
     private static final String X4_MODULE = "enco_x4_lc3";
     private static final String FILTER_MODULE = "lea_native_filter";
     private static final Pattern FULL_MAC = Pattern.compile(
@@ -55,6 +62,7 @@ final class Diagnostics {
     private static final Pattern PREFERENCE_KEY = Pattern.compile(RouteSettings.PREFERENCE_KEY_PATTERN);
     private static final Pattern DECISION = Pattern.compile("decision=(.*?), failure=(.*)$");
     private static final String FEATURES = "  Encore features: ";
+    private static final String HOOKS = "  Encore hooks: ";
     private static final String MISSING = "missing:";
 
     static final String CHECK_SCRIPT = "echo '=== props ==='\n"
@@ -95,7 +103,30 @@ final class Diagnostics {
             + " | tail -n 400; done\n"
             + "echo '=== file:logcat.txt ==='\n"
             + "logcat -d -b main,system,crash -v threadtime | grep -a -E 'Encore|LeAudio|le_audio|BluetoothLowLatency"
-            + "|OPLUS_LE_A2DP|ActiveDeviceManager|AndroidRuntime' | tail -n 3000\n";
+            + "|OPLUS_LE_A2DP|ActiveDeviceManager|AndroidRuntime"
+            + (RouteSettings.DEBUG_BUILD ? "|Csip|HeadsetService|HeadsetStateMachine|A2dpService|A2dpStateMachine"
+                    + "|OplusDualMode|WearCheck|OPLUS gate' | tail -n 8000\n" : "' | tail -n 3000\n")
+            + (RouteSettings.DEBUG_BUILD ? debugExportScript() : "");
+
+    /** Firmware identity, file hashes and the OPLUS Bluetooth JARs, for comparing firmware builds. */
+    private static String debugExportScript() {
+        StringBuilder script = new StringBuilder("echo '=== file:firmware.txt ==='\n")
+                .append("for p in ro.build.display.id ro.build.display.full_id ro.build.version.ota")
+                .append(" ro.build.version.incremental ro.build.fingerprint ro.product.model ro.product.name")
+                .append(" ro.oplus.os_type ro.build.version.release ro.build.version.security_patch;")
+                .append(" do echo \"$p=$(getprop $p)\"; done\n")
+                .append("sha256sum ").append(BLUETOOTH_APK);
+        for (String file : FIRMWARE_FILES) {
+            script.append(' ').append(file);
+        }
+        script.append(" 2>&1\nls -l ").append(BLUETOOTH_APK).append(" 2>&1\n");
+        for (String file : FIRMWARE_FILES) {
+            script.append("echo '=== ").append(BINARY_PREFIX).append("firmware/")
+                    .append(file.substring(file.lastIndexOf('/') + 1)).append(" ==='\n")
+                    .append("base64 ").append(file).append(" 2>/dev/null\n");
+        }
+        return script.toString();
+    }
 
     private final Context context;
 
@@ -112,9 +143,7 @@ final class Diagnostics {
         boolean root = output.access() == Access.GRANTED;
         List<Check> checks = new ArrayList<>();
 
-        boolean tested = RouteSettings.SUPPORTED_FIRMWARE.equals(Build.DISPLAY);
-        add(checks, Group.ENVIRONMENT, tested ? Level.OK : Level.INFO, R.string.diag_firmware,
-                string(tested ? R.string.diag_firmware_tested : R.string.diag_firmware_untested, Build.DISPLAY));
+        add(checks, Group.ENVIRONMENT, Level.INFO, R.string.diag_firmware, Build.DISPLAY);
         add(checks, Group.ENVIRONMENT, root ? Level.OK : Level.FAIL, R.string.diag_root,
                 string(root ? R.string.diag_root_ok : R.string.diag_root_denied));
         checks.add(lsposedCheck(environment));
@@ -126,7 +155,7 @@ final class Diagnostics {
             }
         }
         if (!root) {
-            return new Result(checks, Map.of(), now(), Requirements.UNKNOWN);
+            return new Result(checks, Map.of(), Map.of(), now(), Requirements.UNKNOWN);
         }
 
         boolean bluetoothOn = "1".equals(settings.get("bluetooth_on"));
@@ -169,21 +198,38 @@ final class Diagnostics {
         add(checks, Group.CONFLICTS, Level.INFO, R.string.diag_scene, scene);
 
         Map<String, String> files = new LinkedHashMap<>();
+        Map<String, byte[]> binaries = new LinkedHashMap<>();
         for (Map.Entry<String, List<String>> section : sections.entrySet()) {
             if (section.getKey().startsWith(FILE_PREFIX)) {
                 files.put(section.getKey().substring(FILE_PREFIX.length()), String.join("\n", section.getValue()));
+            } else if (section.getKey().startsWith(BINARY_PREFIX) && !section.getValue().isEmpty()) {
+                try {
+                    binaries.put(section.getKey().substring(BINARY_PREFIX.length()),
+                            Base64.getDecoder().decode(String.join("", section.getValue()).trim()));
+                } catch (IllegalArgumentException error) {
+                    files.put(section.getKey().substring(BINARY_PREFIX.length()) + ".error.txt",
+                            "Could not decode: " + error.getMessage());
+                }
             }
         }
         checks.sort(Comparator.comparing(Check::group));
-        return new Result(checks, files, now(), requirements);
+        return new Result(checks, files, binaries, now(), requirements);
     }
 
-    /** Writes the summary and collected files as a zip, with Bluetooth addresses reduced to their last two bytes. */
+    /**
+     * Writes the summary and collected files as a zip, with Bluetooth addresses reduced to their last two bytes.
+     * Firmware files are stored unchanged.
+     */
     void write(OutputStream stream, Result result, Environment environment, Snapshot live) throws IOException {
         try (ZipOutputStream zip = new ZipOutputStream(stream)) {
             entry(zip, "summary.txt", summary(result, environment, live));
             for (Map.Entry<String, String> file : result.files().entrySet()) {
                 entry(zip, file.getKey(), file.getValue());
+            }
+            for (Map.Entry<String, byte[]> binary : result.binaries().entrySet()) {
+                zip.putNextEntry(new ZipEntry(binary.getKey()));
+                zip.write(binary.getValue());
+                zip.closeEntry();
             }
         }
     }
@@ -248,19 +294,19 @@ final class Diagnostics {
      */
     private Check featureCheck(List<String> encore) {
         Map<String, String> features = new LinkedHashMap<>();
+        Map<String, String> hooks = new LinkedHashMap<>();
         for (String line : encore) {
             if (line.startsWith(FEATURES)) {
-                for (String token : line.substring(FEATURES.length()).trim().split(" ")) {
-                    int split = token.indexOf('=');
-                    if (split > 0) {
-                        features.put(token.substring(0, split), token.substring(split + 1));
-                    }
-                }
+                features.putAll(tokens(line.substring(FEATURES.length())));
+            } else if (line.startsWith(HOOKS)) {
+                hooks.putAll(tokens(line.substring(HOOKS.length())));
             }
         }
         if (features.isEmpty()) {
             return null;
         }
+        String active = hooks.get("active");
+        String hookCount = active == null ? "" : string(R.string.diag_features_hooks, active);
         for (String required : List.of("route", "dualMode")) {
             String state = features.getOrDefault(required, "pending");
             if (state.startsWith(MISSING)) {
@@ -277,6 +323,8 @@ final class Diagnostics {
                 case "whitelist" -> R.string.feature_whitelist;
                 case "gameExit" -> R.string.feature_game_exit;
                 case "gameVnd" -> R.string.feature_game_vnd;
+                case "leOnly" -> R.string.feature_le_only;
+                case "connectLe" -> R.string.feature_connect_le;
                 default -> 0;
             };
             if (entry.getValue().startsWith(MISSING) && label != 0) {
@@ -286,11 +334,23 @@ final class Diagnostics {
         }
         if (!unavailable.isEmpty()) {
             return new Check(Group.ENVIRONMENT, Level.WARN, string(R.string.diag_features),
-                    string(R.string.diag_features_partial, String.join("、", unavailable)),
+                    string(R.string.diag_features_partial, String.join("、", unavailable)) + hookCount,
                     string(R.string.diag_features_hint), null);
         }
-        return check(Group.ENVIRONMENT, pending ? Level.INFO : Level.OK, R.string.diag_features,
-                pending ? R.string.diag_features_pending : R.string.diag_features_ok);
+        return new Check(Group.ENVIRONMENT, pending ? Level.INFO : Level.OK, string(R.string.diag_features),
+                string(pending ? R.string.diag_features_pending : R.string.diag_features_ok) + hookCount);
+    }
+
+    /** Parses "key=value key=value" dump tokens. */
+    private static Map<String, String> tokens(String line) {
+        Map<String, String> values = new LinkedHashMap<>();
+        for (String token : line.trim().split(" ")) {
+            int split = token.indexOf('=');
+            if (split > 0) {
+                values.put(token.substring(0, split), token.substring(split + 1));
+            }
+        }
+        return values;
     }
 
     private Check x4Check(Snapshot snapshot) {

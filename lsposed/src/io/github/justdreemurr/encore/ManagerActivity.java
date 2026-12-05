@@ -121,6 +121,7 @@ public final class ManagerActivity extends Activity {
         Switch route;
         Switch game;
         TextView gameDescription;
+        Switch leOnly;
         TextView moduleStatus;
         ActionButton restart;
         ObjectAnimator spin;
@@ -180,6 +181,7 @@ public final class ManagerActivity extends Activity {
     private SharedPreferences routePreferences;
     private boolean routeEnabled = RouteSettings.DEFAULT_ROUTE_ENABLED;
     private boolean gameEnabled;
+    private boolean leOnlyEnabled;
     private String sceneLock = RouteSettings.SCENE_FOLLOW;
     private boolean writingSwitchByContent;
     private Boolean pendingSwitchByContent;
@@ -257,7 +259,7 @@ public final class ManagerActivity extends Activity {
                 + " surface=" + Integer.toHexString(colors.surface()) + " motion=" + Motion.enabled()
                 + " refresh=" + appearance.refreshSeconds() + "s"
                 + " routeWritable=" + (routePreferences != null) + " route=" + routeEnabled
-                + " gameSaved=" + gameEnabled + " gameEditable=" + (audio != null && audio.game.isEnabled())
+                + " gameSaved=" + gameEnabled + " leOnly=" + leOnlyEnabled + " gameEditable=" + (audio != null && audio.game.isEnabled())
                 + " restarting=" + restarting + " reconnect=" + reconnectRequest + "/" + reconnectPhase);
         writer.println(prefix + "Live: " + snapshot.summary());
         writer.println(prefix + "Banner: " + (audio == null ? null
@@ -703,6 +705,11 @@ public final class ManagerActivity extends Activity {
         views.gameDescription = addDescription(gameItem, R.string.summary_game);
         views.route.setOnCheckedChangeListener((button, checked) -> saveRoute(RouteSettings.ROUTE_ENABLED, checked));
         views.game.setOnCheckedChangeListener((button, checked) -> saveRoute(RouteSettings.GAME_VND, checked));
+        LinearLayout leOnlyItem = listItem(settings);
+        views.leOnly = addSwitch(leOnlyItem, R.id.le_only_switch, R.string.enable_le_only);
+        addDescription(leOnlyItem, R.string.summary_le_only);
+        views.leOnly.setOnCheckedChangeListener((button, checked) ->
+                saveRoute(RouteSettings.LE_ONLY_THIRD_PARTY, checked));
         LinearLayout reconnectItem = listItem(settings);
         views.reconnect = button(R.id.reconnect_x4, R.string.reconnect_x4, R.drawable.ic_encore_glyph,
                 shape(colors.primary(), 20), colors.onPrimary(), this::reconnectX4);
@@ -1437,6 +1444,7 @@ public final class ManagerActivity extends Activity {
                     SharedPreferences remote = service.getRemotePreferences(RouteSettings.FILE);
                     routeEnabled = remote.getBoolean(RouteSettings.ROUTE_ENABLED, RouteSettings.DEFAULT_ROUTE_ENABLED);
                     gameEnabled = remote.getBoolean(RouteSettings.GAME_VND, false);
+                    leOnlyEnabled = remote.getBoolean(RouteSettings.LE_ONLY_THIRD_PARTY, false);
                     sceneLock = remote.getString(RouteSettings.SCENE_LOCK, RouteSettings.SCENE_FOLLOW);
                     routePreferences = remote;
                 }
@@ -1456,14 +1464,15 @@ public final class ManagerActivity extends Activity {
         }
         try {
             if (routePreferences.edit().putBoolean(key, checked).commit()) {
-                if (RouteSettings.ROUTE_ENABLED.equals(key)) {
-                    routeEnabled = checked;
-                } else {
-                    gameEnabled = checked;
+                switch (key) {
+                    case RouteSettings.ROUTE_ENABLED -> routeEnabled = checked;
+                    case RouteSettings.GAME_VND -> gameEnabled = checked;
+                    default -> leOnlyEnabled = checked;
                 }
                 Log.i(TAG, "Saved " + key + "=" + checked);
                 renderRoute(true);
-                showSnackbar(R.string.saved_reconnect);
+                showSnackbar(RouteSettings.LE_ONLY_THIRD_PARTY.equals(key) ? R.string.saved_repair
+                        : R.string.saved_reconnect);
                 return;
             }
         } catch (RuntimeException error) {
@@ -1483,9 +1492,12 @@ public final class ManagerActivity extends Activity {
         audio.route.setChecked(ready && routeEnabled);
         audio.game.setEnabled(ready && routeEnabled);
         audio.game.setChecked(ready && routeEnabled && gameEnabled);
+        audio.leOnly.setEnabled(ready);
+        audio.leOnly.setChecked(ready && leOnlyEnabled);
         if (!animate || !Motion.enabled()) {
             audio.route.jumpDrawablesToCurrentState();
             audio.game.jumpDrawablesToCurrentState();
+            audio.leOnly.jumpDrawablesToCurrentState();
         }
         renderingSwitches = false;
         int description = R.string.summary_game;

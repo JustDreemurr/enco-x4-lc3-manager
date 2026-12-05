@@ -1,6 +1,6 @@
 <resources>
     <string name="app_name">Encore</string>
-    <string name="app_description">Enco X4 LE Audio 路由与 Game_Vnd 低延迟管理</string>
+    <string name="app_description">Enco X4 LE Audio（LC3）路由管理</string>
     <string name="app_subtitle">Enco X4 · LE Audio</string>
     <string name="settings_title">设置</string>
     <string name="settings_subtitle">外观与实时数据</string>
@@ -47,6 +47,9 @@
     <string name="enable_game">Game_Vnd</string>
     <string name="summary_game">（实验性）高通低延迟，可能导致丢包和连接不稳定</string>
     <string name="summary_game_blocked">需先开启 X4 路由接管</string>
+    <string name="enable_le_only">第三方 LE Audio 耳机</string>
+    <string name="summary_le_only">（实验性）新配对的第三方 LE Audio 耳机只用 LC3 连接，不再使用经典蓝牙，已配对的耳机需重新配对</string>
+    <string name="saved_repair">已保存，重新配对耳机后生效</string>
     <string name="reconnect_x4">重连 Enco X4</string>
     <string name="summary_reconnect">断开并重连 X4，让设置立即生效</string>
     <string name="reconnect_requesting">正在请求…</string>
@@ -59,10 +62,10 @@
     <string name="reconnect_no_response">蓝牙进程未响应，请先重启作用域</string>
     <string name="reconnect_unavailable">请先在 LSPosed 启用 Encore 并勾选蓝牙作用域</string>
     <string name="summary_game_remembered">重新开启 X4 路由接管后恢复</string>
-    <string name="enhance_entry_title">LE Audio Native Filter 增强</string>
+    <string name="enhance_entry_title">LE Audio Native Filter 附加功能</string>
     <string name="enhance_entry_summary">\@Flyfish233 · Media / Game 场景切换</string>
 
-    <string name="enhance_title">Native Filter 增强</string>
+    <string name="enhance_title">Native Filter 附加功能</string>
     <string name="enhance_subtitle">LE Audio Native Filter · \@Flyfish233</string>
     <string name="scene_switch_heading">场景切换</string>
     <string name="scene_switch_by_content">按播放内容切换 Media / Game 场景</string>
@@ -102,18 +105,19 @@
     <string name="diag_export_failed">导出失败，请重试</string>
     <string name="diag_export_root">未获得 Root，仅导出了检测结果</string>
     <string name="diag_firmware">固件</string>
-    <string name="diag_firmware_tested">%1$s · 已实测</string>
-    <string name="diag_firmware_untested">%1$s · 未实测，按功能检测启用</string>
     <string name="diag_features">功能适配</string>
     <string name="diag_features_ok">全部可用</string>
     <string name="diag_features_pending">等待蓝牙服务就绪后检测</string>
     <string name="diag_features_required">固件缺少 %1$s，X4 路由未启用</string>
     <string name="diag_features_partial">以下功能不可用：%1$s</string>
+    <string name="diag_features_hooks">" · %1$s 个 hook 生效"</string>
     <string name="diag_features_hint">导出日志并反馈，附上机型和固件版本</string>
     <string name="feature_wear">戴回后保持 LE Audio</string>
     <string name="feature_whitelist">免安装白名单应用</string>
     <string name="feature_game_exit">退出游戏保持 LE Audio</string>
     <string name="feature_game_vnd">Game_Vnd</string>
+    <string name="feature_le_only">第三方 LE Audio 耳机</string>
+    <string name="feature_connect_le">连接时直接选 LE Audio</string>
     <string name="diag_root">Root 权限</string>
     <string name="diag_root_ok">已授权</string>
     <string name="diag_root_denied">未授权，无法读取链路状态和日志</string>

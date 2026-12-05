@@ -3,24 +3,30 @@ package io.github.justdreemurr.encore;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothProfile;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.media.AudioManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Message;
+import android.os.ParcelUuid;
 import android.os.SystemClock;
+import android.os.UserHandle;
 import android.provider.Settings;
 import android.util.Log;
 
 import io.github.libxposed.api.XposedModule;
 
 import java.io.PrintWriter;
+import java.lang.reflect.Executable;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.LinkedHashMap;
@@ -29,14 +35,16 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 public final class EncoreModule extends XposedModule {
     private static final String TAG = "Encore";
-    private static final String VERSION = "0.7.3";
-    private static final int EVENT_LIMIT = 80;
+    private static final String VERSION = "0.8.0";
+    private static final int EVENT_LIMIT = RouteSettings.DEBUG_BUILD ? 400 : 80;
+    private static final long FALLBACK_WINDOW_MS = 10000;
     private static final String BLUETOOTH_PACKAGE = RouteSettings.BLUETOOTH_PACKAGE;
     private static final String TARGET_NAME = "OPPO Enco X4";
     private static final String LOW_LATENCY_STATE_MACHINE =
@@ -44,6 +52,10 @@ public final class EncoreModule extends XposedModule {
     private static final String WEAR_CHECK = "com.oplus.bluetooth.feature.wearcheck.OplusBluetoothWearCheck";
     private static final String LOW_LATENCY_SERVICE = "com.oplus.bluetooth.feature.lowlatency.BluetoothLowLatencyService";
     private static final String DUAL_MODE_MANAGER = "com.oplus.bluetooth.btservice.OplusDualModeManagerImpl";
+    private static final String LE_AUDIO_POLICY_EXT = "com.oplus.bluetooth.leaudio.OplusLeAudioPhonePolicyExt";
+    private static final String ADM_EXT = "com.oplus.bluetooth.btservice.OplusActiveDeviceManagerExtImpl";
+    private static final String WEAR_CHECK_TYPE = "com.oplus.bluetooth.common.interfaces.IOplusBluetoothWearCheck";
+    private static final ParcelUuid LE_AUDIO_UUID = ParcelUuid.fromString("0000184E-0000-1000-8000-00805F9B34FB");
     private static final long ROUTE_SETTLE_MS = 250;
     private static final long VERIFY_DELAY_MS = 1500;
     private static final long STARTUP_FALLBACK_WINDOW_MS = 3000;
@@ -57,14 +69,22 @@ public final class EncoreModule extends XposedModule {
     private static final long RECONNECT_DISCONNECT_TIMEOUT_MS = 6000;
     private static final long RECONNECT_CONNECT_TIMEOUT_MS = 15000;
     private static final int INVALID_GROUP = -1;
+    private static final String QTI_UPDATE_CODEC_CONFIG = "qti.intent.bluetooth.action.UPDATE_CODEC_CONFIG";
     private boolean bluetoothProcess;
     private boolean installed;
     private final ArrayDeque<String> events = new ArrayDeque<>();
     /** Binding state per feature: "pending", "ok" or "missing:<member>". route and dualMode are required. */
     private final Map<String, String> features = Collections.synchronizedMap(new LinkedHashMap<>());
+    /** Debug builds only: binding state of each trace hook, "ok" or "missing:<member>". */
+    private final Map<String, String> traces = Collections.synchronizedMap(new LinkedHashMap<>());
+    /** Hooks that change or observe Bluetooth behaviour, kept until unhooked; reported as the active hook count. */
+    private final Set<HookHandle> hooks = ConcurrentHashMap.newKeySet();
+    /** Debug builds only: observation hooks installed for "Encore debug:" traces. */
+    private final AtomicInteger traceHooks = new AtomicInteger();
 
     {
-        for (String name : List.of("route", "dualMode", "wear", "whitelist", "gameExit", "gameVnd")) {
+        for (String name : List.of("route", "dualMode", "wear", "whitelist", "gameExit", "gameVnd", "leOnly",
+                "connectLe")) {
             features.put(name, "pending");
         }
     }
@@ -88,125 +108,131 @@ public final class EncoreModule extends XposedModule {
             return;
         }
         report(Log.INFO, "Bluetooth package ready (first=" + param.isFirstPackage() + ")");
-        if (!RouteSettings.SUPPORTED_FIRMWARE.equals(Build.DISPLAY)) {
-            report(Log.INFO, "Untested firmware " + Build.DISPLAY + "; enabling features whose bindings resolve");
-        }
         try {
             RouteHooks route = new RouteHooks(param.getClassLoader());
             List<HookHandle> handles = new ArrayList<>();
             try {
-                handles.add(hook(route.admStart).setExceptionMode(ExceptionMode.PROTECTIVE)
-                        .intercept(chain -> {
-                            Object adm = chain.getThisObject();
-                            Object result = chain.proceed();
-                            route.checkVendorFeatures(adm);
-                            route.installWearCheckHooks(adm);
-                            route.installWhitelistHooks(adm);
-                            route.installGameExitHook(adm);
-                            route.schedule(adm);
-                            return result;
-                        }));
-                handles.add(hook(route.admDump).setExceptionMode(ExceptionMode.PROTECTIVE)
-                        .intercept(chain -> {
-                            PrintWriter writer = (PrintWriter) chain.getArg(0);
-                            writer.println("  Encore version: " + VERSION);
-                            writer.println("  Encore features: " + featureLine());
-                            writer.println("  Encore: " + route.diagnostics());
-                            writer.println("  Encore prerequisites: " + route.prerequisites(chain.getThisObject()));
-                            dumpEvents(writer);
-                            return chain.proceed();
-                        }));
-                handles.add(hook(route.profileActiveChanged)
-                    .setExceptionMode(ExceptionMode.PROTECTIVE)
-                    .intercept(chain -> {
-                        Object result = chain.proceed();
-                        int profile = (int) chain.getArg(0);
-                        if (profile == BluetoothProfile.LE_AUDIO) {
-                            route.onLeActiveChanged((BluetoothDevice) chain.getArg(1));
+                handles.add(install(route.admStart, chain -> {
+                    Object adm = chain.getThisObject();
+                    Object result = chain.proceed();
+                    route.checkVendorFeatures(adm);
+                    route.installWearCheckHooks(adm);
+                    route.installWhitelistHooks(adm);
+                    route.installGameExitHook(adm);
+                    route.installLeOnlyHook(adm);
+                    route.installConnectLeHooks(adm);
+                    if (RouteSettings.DEBUG_BUILD) {
+                        route.installDebugTraces(adm);
+                    }
+                    route.schedule(adm);
+                    return result;
+                }));
+                handles.add(install(route.admDump, chain -> {
+                    PrintWriter writer = (PrintWriter) chain.getArg(0);
+                    writer.println("  Encore version: " + VERSION);
+                    writer.println("  Encore features: " + featureLine());
+                    writer.println("  Encore hooks: " + hookLine());
+                    if (RouteSettings.DEBUG_BUILD) {
+                        writer.println("  Encore firmware: " + Build.DISPLAY + " " + Build.FINGERPRINT);
+                        writer.println("  Encore debug: " + mapLine(traces));
+                    }
+                    writer.println("  Encore: " + route.diagnostics());
+                    writer.println("  Encore prerequisites: " + route.prerequisites(chain.getThisObject()));
+                    dumpEvents(writer);
+                    return chain.proceed();
+                }));
+                handles.add(install(route.profileActiveChanged, chain -> {
+                    Object result = chain.proceed();
+                    int profile = (int) chain.getArg(0);
+                    if (RouteSettings.DEBUG_BUILD) {
+                        route.traceActiveChange(profile, (BluetoothDevice) chain.getArg(1));
+                    }
+                    if (profile == BluetoothProfile.LE_AUDIO) {
+                        route.onLeActiveChanged((BluetoothDevice) chain.getArg(1));
+                    }
+                    if (profile == BluetoothProfile.A2DP || profile == BluetoothProfile.LE_AUDIO) {
+                        route.schedule(chain.getThisObject());
+                    }
+                    return result;
+                }));
+                handles.add(install(route.leSetInGame,
+                        chain -> chain.proceed(new Object[] {route.inGameFor((boolean) chain.getArg(0))})));
+                handles.add(install(route.profileConnectionChanged, chain -> {
+                    Object result = chain.proceed();
+                    int profile = (int) chain.getArg(0);
+                    int state = (int) chain.getArg(3);
+                    BluetoothDevice device = (BluetoothDevice) chain.getArg(1);
+                    if (profile == BluetoothProfile.A2DP && state == BluetoothProfile.STATE_DISCONNECTED) {
+                        route.clearHfpRetry(device);
+                        route.onA2dpDisconnected(device);
+                    }
+                    if ((profile == BluetoothProfile.LE_AUDIO && state == BluetoothProfile.STATE_CONNECTED)
+                            || (profile == BluetoothProfile.HEADSET
+                                    && state == BluetoothProfile.STATE_DISCONNECTED
+                                    && device != null && TARGET_NAME.equals(device.getName()))) {
+                        route.schedule(chain.getThisObject());
+                    }
+                    return result;
+                }));
+                handles.add(install(route.hfpConnected, chain -> {
+                    Object result = chain.proceed();
+                    BluetoothDevice device = (BluetoothDevice) chain.getArg(0);
+                    if (device != null && TARGET_NAME.equals(device.getName())) {
+                        route.schedule(chain.getThisObject());
+                    }
+                    return result;
+                }));
+                handles.add(install(route.hfpSetActive, chain -> {
+                    route.noteHfpActivation((BluetoothDevice) chain.getArg(0));
+                    return chain.proceed();
+                }));
+                handles.add(install(route.connectLeNative, chain -> {
+                    route.prepareGameVnd(chain.getThisObject(), (BluetoothDevice) chain.getArg(0));
+                    return chain.proceed();
+                }));
+                handles.add(install(route.setClassicActive, chain -> {
+                    Object a2dp = chain.getThisObject();
+                    Object adm = route.a2dpAdm.get(a2dp);
+                    BluetoothDevice device = (BluetoothDevice) chain.getArg(0);
+                    if (RouteSettings.DEBUG_BUILD) {
+                        route.traceA2dpActivation(device);
+                    }
+                    route.clearGameVndForOtherDevice(device);
+                    if (route.keepX4OnLe(device)) {
+                        return false;
+                    }
+                    if (route.deferA2dp(adm, a2dp, device)) {
+                        return false;
+                    }
+                    Object result = chain.proceed();
+                    if (Boolean.TRUE.equals(result)) {
+                        route.schedule(adm);
+                    }
+                    return result;
+                }));
+                handles.add(install(route.setLeServiceActive, chain -> {
+                    BluetoothDevice device = (BluetoothDevice) chain.getArg(0);
+                    if (device == null) {
+                        if (RouteSettings.DEBUG_BUILD) {
+                            route.traceLeRemoval("LeAudioService.setActiveDevice(null)");
                         }
-                        if (profile == BluetoothProfile.A2DP || profile == BluetoothProfile.LE_AUDIO) {
-                            route.schedule(chain.getThisObject());
+                        if (route.handleLeRemoval(chain.getThisObject(), true)) {
+                            return true;
                         }
-                        return result;
-                    }));
-                handles.add(hook(route.leSetInGame).setExceptionMode(ExceptionMode.PROTECTIVE)
-                        .intercept(chain -> chain.proceed(new Object[] {route.inGameFor((boolean) chain.getArg(0))})));
-                handles.add(hook(route.profileConnectionChanged).setExceptionMode(ExceptionMode.PROTECTIVE)
-                        .intercept(chain -> {
-                            Object result = chain.proceed();
-                            int profile = (int) chain.getArg(0);
-                            int state = (int) chain.getArg(3);
-                            BluetoothDevice device = (BluetoothDevice) chain.getArg(1);
-                            if (profile == BluetoothProfile.A2DP && state == BluetoothProfile.STATE_DISCONNECTED) {
-                                route.clearHfpRetry(device);
-                                route.onA2dpDisconnected(device);
-                            }
-                            if ((profile == BluetoothProfile.LE_AUDIO && state == BluetoothProfile.STATE_CONNECTED)
-                                    || (profile == BluetoothProfile.HEADSET
-                                            && state == BluetoothProfile.STATE_DISCONNECTED
-                                            && device != null && TARGET_NAME.equals(device.getName()))) {
-                                route.schedule(chain.getThisObject());
-                            }
-                            return result;
-                        }));
-                handles.add(hook(route.hfpConnected).setExceptionMode(ExceptionMode.PROTECTIVE)
-                        .intercept(chain -> {
-                            Object result = chain.proceed();
-                            BluetoothDevice device = (BluetoothDevice) chain.getArg(0);
-                            if (device != null && TARGET_NAME.equals(device.getName())) {
-                                route.schedule(chain.getThisObject());
-                            }
-                            return result;
-                        }));
-                handles.add(hook(route.hfpSetActive).setExceptionMode(ExceptionMode.PROTECTIVE)
-                        .intercept(chain -> {
-                            route.noteHfpActivation((BluetoothDevice) chain.getArg(0));
-                            return chain.proceed();
-                        }));
-                handles.add(hook(route.connectLeNative).setExceptionMode(ExceptionMode.PROTECTIVE)
-                        .intercept(chain -> {
-                            route.prepareGameVnd(chain.getThisObject(), (BluetoothDevice) chain.getArg(0));
-                            return chain.proceed();
-                        }));
-                handles.add(hook(route.setClassicActive).setExceptionMode(ExceptionMode.PROTECTIVE)
-                        .intercept(chain -> {
-                            Object a2dp = chain.getThisObject();
-                            Object adm = route.a2dpAdm.get(a2dp);
-                            BluetoothDevice device = (BluetoothDevice) chain.getArg(0);
-                            route.clearGameVndForOtherDevice(device);
-                            if (route.keepX4OnLe(device)) {
-                                return false;
-                            }
-                            if (route.deferA2dp(adm, a2dp, device)) {
-                                return false;
-                            }
-                            Object result = chain.proceed();
-                            if (Boolean.TRUE.equals(result)) {
-                                route.schedule(adm);
-                            }
-                            return result;
-                        }));
-                handles.add(hook(route.setLeServiceActive).setExceptionMode(ExceptionMode.PROTECTIVE)
-                        .intercept(chain -> {
-                            BluetoothDevice device = (BluetoothDevice) chain.getArg(0);
-                            if (device == null) {
-                                if (route.handleLeRemoval(chain.getThisObject(), true)) {
-                                    return true;
-                                }
-                            } else {
-                                route.clearGameVndForOtherDevice(device);
-                            }
-                            return chain.proceed();
-                        }));
-                handles.add(hook(route.removeLeServiceActive).setExceptionMode(ExceptionMode.PROTECTIVE)
-                        .intercept(chain -> {
-                            route.handleLeRemoval(chain.getThisObject(), false);
-                            return chain.proceed();
-                        }));
+                    } else {
+                        route.clearGameVndForOtherDevice(device);
+                    }
+                    return chain.proceed();
+                }));
+                handles.add(install(route.removeLeServiceActive, chain -> {
+                    if (RouteSettings.DEBUG_BUILD) {
+                        route.traceLeRemoval("LeAudioService.removeActiveDevice(" + chain.getArg(0) + ")");
+                    }
+                    route.handleLeRemoval(chain.getThisObject(), false);
+                    return chain.proceed();
+                }));
             } catch (RuntimeException | LinkageError error) {
-                for (HookHandle handle : handles) {
-                    handle.unhook();
-                }
+                release(handles);
                 throw error;
             }
             installed = true;
@@ -229,10 +255,11 @@ public final class EncoreModule extends XposedModule {
         try {
             Method dump = RouteHooks.method(RouteHooks.load(loader, "com.android.bluetooth.btservice.ActiveDeviceManager"),
                     "dump", PrintWriter.class);
-            hook(dump).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
+            install(dump, chain -> {
                 PrintWriter writer = (PrintWriter) chain.getArg(0);
                 writer.println("  Encore version: " + VERSION);
                 writer.println("  Encore features: " + featureLine());
+                writer.println("  Encore hooks: " + hookLine());
                 writer.println("  Encore prerequisites: state=unsupported");
                 dumpEvents(writer);
                 return chain.proceed();
@@ -248,9 +275,31 @@ public final class EncoreModule extends XposedModule {
     }
 
     private String featureLine() {
+        return mapLine(features);
+    }
+
+    /** Installs a hook that keeps the original method running if the callback throws, and counts it as active. */
+    private HookHandle install(Executable target, Hooker hooker) {
+        HookHandle handle = hook(target).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(hooker);
+        hooks.add(handle);
+        return handle;
+    }
+
+    private void release(List<HookHandle> handles) {
+        for (HookHandle handle : handles) {
+            handle.unhook();
+            hooks.remove(handle);
+        }
+    }
+
+    private String hookLine() {
+        return "active=" + hooks.size() + " traces=" + traceHooks.get();
+    }
+
+    private static String mapLine(Map<String, String> values) {
         StringBuilder line = new StringBuilder();
-        synchronized (features) {
-            for (Map.Entry<String, String> entry : features.entrySet()) {
+        synchronized (values) {
+            for (Map.Entry<String, String> entry : values.entrySet()) {
                 line.append(line.length() == 0 ? "" : " ").append(entry.getKey()).append('=').append(entry.getValue());
             }
         }
@@ -378,6 +427,8 @@ public final class EncoreModule extends XposedModule {
         private long gameVndRequestId;
         private volatile String gameVndDecision = "Waiting for X4";
         private volatile String gameVndRemoteDecision = "No earbud WALT notification";
+        private volatile String gameCodecDecision = "Not requested";
+        private boolean gameCodecApplied;
         private BluetoothDevice directTried;
         private volatile String directResult;
         private volatile String lastFailure;
@@ -385,6 +436,18 @@ public final class EncoreModule extends XposedModule {
         private volatile long lowLatencyExitAt;
         private volatile long gameExitKeepLeUntil;
         private volatile boolean gameExitHookInstalled;
+        private volatile boolean leOnlyHookInstalled;
+        /** Name of the firmware LE Audio selection gate running on this thread, if routing is enabled. */
+        private final ThreadLocal<String> leGate = new ThreadLocal<>();
+        /** Whether the gate's latest dual-connection check on this thread was for X4. */
+        private final ThreadLocal<Boolean> leGateX4 = new ThreadLocal<>();
+        private volatile boolean connectLeHooksInstalled;
+        private volatile String connectLeDecision = "Waiting for an LE Audio selection";
+        private volatile long connectLeReportedAt;
+        private volatile boolean debugTracesInstalled;
+        private volatile long x4LeLostAt;
+        private final Map<String, String> traceResults = new ConcurrentHashMap<>();
+        private volatile String leOnlyDecision = "Waiting for pairing";
         private volatile String lastDecision;
         private volatile String lastRequest;
         private volatile String lastRemoval;
@@ -473,10 +536,13 @@ public final class EncoreModule extends XposedModule {
                     + "\n  Encore direct: " + directResult
                     + "\n  Encore Game_Vnd: " + gameVndDecision
                     + "\n  Encore earbud WALT: " + gameVndRemoteDecision
+                    + "\n  Encore Game_Vnd codec: " + gameCodecDecision
                     + "\n  Encore verification: " + lastVerification
                     + "\n  Encore scene: " + sceneDecision
                     + "\n  Encore wear: " + wearDecision
                     + "\n  Encore whitelist: " + whitelistDecision
+                    + "\n  Encore LE-only: " + leOnlyDecision
+                    + "\n  Encore connect LE: " + connectLeDecision
                     + "\n  Encore reconnect: " + reconnectStatus;
         }
 
@@ -603,6 +669,178 @@ public final class EncoreModule extends XposedModule {
             applySceneLock();
         }
 
+        /** Debug builds: marks X4 leaving LE Audio and a following switch to A2DP as a fallback. */
+        void traceActiveChange(int profile, BluetoothDevice device) {
+            boolean x4 = isX4(device);
+            if (profile == BluetoothProfile.LE_AUDIO) {
+                if (x4 && !x4LeActive) {
+                    trace("X4 became the LE Audio device");
+                } else if (!x4 && x4LeActive) {
+                    x4LeLostAt = SystemClock.elapsedRealtime();
+                    trace("X4 left LE Audio, LE Audio device is now " + describe(device));
+                }
+            } else if (profile == BluetoothProfile.A2DP && x4) {
+                long since = SystemClock.elapsedRealtime() - x4LeLostAt;
+                trace(x4LeLostAt != 0 && since <= FALLBACK_WINDOW_MS
+                        ? "FALLBACK: X4 moved from LE Audio to A2DP " + since + " ms after leaving LE Audio"
+                        : "X4 became the A2DP device, LE Audio active=" + x4LeActive);
+            }
+        }
+
+        /** Debug builds: who removes the LE Audio device while X4 uses it. */
+        void traceLeRemoval(String source) {
+            if (x4LeActive) {
+                trace(source + " while X4 is on LE Audio" + callers());
+            }
+        }
+
+        /** Debug builds: who makes X4 the A2DP device. */
+        void traceA2dpActivation(BluetoothDevice device) {
+            if (isX4(device)) {
+                trace("A2dpService.setActiveDevice(X4), LE Audio active=" + x4LeActive + callers());
+            }
+        }
+
+        /**
+         * Debug builds: records calls to the firmware methods that decide whether X4 stays on LE Audio, including
+         * those that changed in newer firmware (CSIP member gate, HFP audio handling, LE Audio disconnection).
+         * The hooks only observe; a member this firmware lacks is reported as missing in "Encore debug:".
+         */
+        synchronized void installDebugTraces(Object adm) {
+            if (debugTracesInstalled) {
+                return;
+            }
+            Object extension;
+            try {
+                extension = admExtension.get(adm);
+            } catch (ReflectiveOperationException error) {
+                return;
+            }
+            if (extension == null) {
+                return;
+            }
+            debugTracesInstalled = true;
+            ClassLoader aosp = adm.getClass().getClassLoader();
+            ClassLoader vendor = extension.getClass().getClassLoader();
+            String le = "com.android.bluetooth.le_audio.LeAudioService";
+            String adms = "com.android.bluetooth.btservice.ActiveDeviceManager";
+            String admExt = ADM_EXT;
+            traceCalls("csipMember", aosp, "com.android.bluetooth.csip.CsipSetCoordinatorService",
+                    "notifySetMemberAvailable", false, false);
+            traceCalls("csipGate", vendor, "com.oplus.bluetooth.leaudio.OplusLeAudioRemoteDevice",
+                    "oplusShouldNotifySetMemberAvailable", false, false);
+            traceCalls("hfpAudio", aosp, "com.android.bluetooth.hfp.HeadsetService",
+                    "onAudioStateChangedFromStateMachine", false, false);
+            traceCalls("leDisconnected", aosp, le, "deviceDisconnected", true, false);
+            traceCalls("leGroupActive", aosp, le, "handleGroupTransitToActive", false, false);
+            traceCalls("leGroupInactive", aosp, le, "handleGroupTransitToInactive", true, false);
+            traceCalls("fallbackDevice", aosp, adms, "setFallbackDeviceActiveLocked", true, false);
+            traceCalls("dualModeUpdate", aosp, adms, "updateLeAudioActiveDeviceIfDualMode", true, false);
+            traceCalls("dualNeeded", vendor, DUAL_MODE_MANAGER, "isDualConnectionNeeded", false, true);
+            traceCalls("needLeaActive", vendor, DUAL_MODE_MANAGER, "needLeaActive", false, true);
+            traceCalls("switchToBr", vendor, DUAL_MODE_MANAGER, "shouldSwitchToBrWhenLeDisconnected", true, false);
+            traceCalls("preferenceDisconnect", vendor, DUAL_MODE_MANAGER, "disconnectLeaGroupForPreference", true,
+                    false);
+            traceCalls("multiConn", vendor, DUAL_MODE_MANAGER, "handleEarbudsMultiConnOccupied", false, false);
+            traceCalls("leaConnected", vendor, admExt, "oplusHandleLeaConnected", false, false);
+            traceCalls("dualModeLe", vendor, admExt, "trySetLeAudioActiveDeviceWhenDualModeNeeded", false, false);
+            traceCalls("a2dpBefore", vendor, "com.oplus.bluetooth.a2dp.OplusA2dpServiceExtImpl",
+                    "oplusSetActiveBefore", false, false);
+            traceCalls("lowLatencyEnter", vendor, LOW_LATENCY_STATE_MACHINE + "$NormalState",
+                    "processEnterLowLatency", false, false);
+            traceCalls("lowLatencyExit", vendor, LOW_LATENCY_STATE_MACHINE + "$LowLatencyState",
+                    "processExitLowLatency", false, false);
+        }
+
+        /**
+         * Hooks every overload of the method. Calls with Bluetooth device arguments are recorded only when one of
+         * them is X4; changesOnly records a call only when its result differs from the previous one.
+         */
+        private void traceCalls(String key, ClassLoader loader, String className, String methodName,
+                boolean withCallers, boolean changesOnly) {
+            try {
+                String label = className.substring(className.lastIndexOf('.') + 1) + "." + methodName;
+                int hooked = 0;
+                for (Method target : load(loader, className).getDeclaredMethods()) {
+                    if (!target.getName().equals(methodName) || Modifier.isAbstract(target.getModifiers())) {
+                        continue;
+                    }
+                    boolean returns = target.getReturnType() != void.class;
+                    hook(target).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
+                        Object result = chain.proceed();
+                        recordCall(label, chain.getArgs(), returns ? String.valueOf(result) : null, withCallers,
+                                changesOnly);
+                        return result;
+                    });
+                    traceHooks.incrementAndGet();
+                    hooked++;
+                }
+                if (hooked == 0) {
+                    throw new NoSuchMethodException(className + "." + methodName);
+                }
+                traces.put(key, "ok");
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
+                traces.put(key, "missing:" + missingMember(error));
+            }
+        }
+
+        private void recordCall(String label, List<Object> args, String result, boolean withCallers,
+                boolean changesOnly) {
+            boolean hasDevice = false;
+            boolean hasX4 = false;
+            StringBuilder call = new StringBuilder(label).append('(');
+            for (int index = 0; index < args.size(); index++) {
+                Object arg = args.get(index);
+                call.append(index == 0 ? "" : ", ");
+                if (arg instanceof BluetoothDevice device) {
+                    hasDevice = true;
+                    hasX4 |= isX4(device);
+                    call.append(describe(device));
+                } else {
+                    call.append(arg);
+                }
+            }
+            call.append(')');
+            if (hasDevice && !hasX4) {
+                return;
+            }
+            if (changesOnly && result != null && result.equals(traceResults.put(call.toString(), result))) {
+                return;
+            }
+            trace(call + (result == null ? "" : " -> " + result) + (withCallers ? callers() : ""));
+        }
+
+        private void trace(String message) {
+            report(Log.INFO, "TRACE " + message + " [" + Thread.currentThread().getName() + "]");
+        }
+
+        /** The nearest Bluetooth and OPLUS frames on the current stack, innermost first. */
+        private String callers() {
+            StringBuilder callers = new StringBuilder();
+            int count = 0;
+            for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
+                String owner = frame.getClassName();
+                if ((owner.startsWith("com.oplus.") || owner.startsWith("com.android.bluetooth.")) && count < 10) {
+                    callers.append(" <- ").append(owner.substring(owner.lastIndexOf('.') + 1)).append('.')
+                            .append(frame.getMethodName());
+                    count++;
+                }
+            }
+            return callers.toString();
+        }
+
+        private boolean isX4(BluetoothDevice device) {
+            return device != null && TARGET_NAME.equals(device.getName());
+        }
+
+        private String describe(BluetoothDevice device) {
+            if (device == null) {
+                return "null";
+            }
+            String address = device.getAddress();
+            return device.getName() + " " + address.substring(Math.max(0, address.length() - 5));
+        }
+
         /**
          * Resolves the vendor bindings that routing and Game_Vnd need once the OPLUS extension exists, so missing
          * firmware members show up in diagnostics before X4 connects.
@@ -652,7 +890,7 @@ public final class EncoreModule extends XposedModule {
                 Method process = method(load(loader, WEAR_CHECK), "processHeadsetStatusChanged",
                         String.class, boolean.class, boolean.class, boolean.class);
                 Method ultraGameMode = method(load(loader, LOW_LATENCY_SERVICE), "isUltraGameMode");
-                hook(process).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
+                install(process, chain -> {
                     noteWearStatus((String) chain.getArg(0), (boolean) chain.getArg(1), (boolean) chain.getArg(2),
                             (boolean) chain.getArg(3));
                     if (!wearSelectsX4((String) chain.getArg(0), (boolean) chain.getArg(1))) {
@@ -665,7 +903,7 @@ public final class EncoreModule extends XposedModule {
                         wearKeepsLe.remove();
                     }
                 });
-                hook(ultraGameMode).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
+                install(ultraGameMode, chain -> {
                     Object result = chain.proceed();
                     if (Boolean.TRUE.equals(wearKeepsLe.get()) && !Boolean.TRUE.equals(result)
                             && calledByWearStatusChange()) {
@@ -711,7 +949,7 @@ public final class EncoreModule extends XposedModule {
                 Method appsChanged = method(dualMode, "onLowLatencyPackageChanged", boolean.class, boolean.class);
                 Method leDisconnect = method(load(loader, "com.android.bluetooth.le_audio.LeAudioService"),
                         "disconnect", BluetoothDevice.class);
-                hook(needed).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
+                install(needed, chain -> {
                     BluetoothDevice device = (BluetoothDevice) chain.getArg(0);
                     if (device == null || !routingEnabled() || !TARGET_NAME.equals(device.getName())) {
                         return chain.proceed();
@@ -723,7 +961,7 @@ public final class EncoreModule extends XposedModule {
                         checkingX4DualConnection.remove();
                     }
                 });
-                hook(installedApp).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
+                install(installedApp, chain -> {
                     Object result = chain.proceed();
                     if (Boolean.TRUE.equals(checkingX4DualConnection.get()) && !Boolean.TRUE.equals(result)) {
                         noteWhitelistDecision("Passed the dual-mode whitelist check for X4");
@@ -731,7 +969,7 @@ public final class EncoreModule extends XposedModule {
                     }
                     return result;
                 });
-                hook(appsChanged).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
+                install(appsChanged, chain -> {
                     if (!routingEnabled()) {
                         return chain.proceed();
                     }
@@ -742,7 +980,7 @@ public final class EncoreModule extends XposedModule {
                         whitelistAppsChanged.remove();
                     }
                 });
-                hook(leDisconnect).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
+                install(leDisconnect, chain -> {
                     BluetoothDevice device = (BluetoothDevice) chain.getArg(0);
                     if (Boolean.TRUE.equals(whitelistAppsChanged.get()) && device != null
                             && TARGET_NAME.equals(device.getName())) {
@@ -788,7 +1026,7 @@ public final class EncoreModule extends XposedModule {
                 Field outer = field(lowLatencyState, "this$0");
                 Field leAudioActive = field(machine, "mIsLEAudioActive");
                 Field lowLatencyDevice = field(machine, "mDevice");
-                hook(exit).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
+                install(exit, chain -> {
                     Object stateMachine = outer.get(chain.getThisObject());
                     BluetoothDevice device = (BluetoothDevice) lowLatencyDevice.get(stateMachine);
                     if (!routingEnabled() || !x4LeActive || device == null || !TARGET_NAME.equals(device.getName())
@@ -812,6 +1050,155 @@ public final class EncoreModule extends XposedModule {
                 feature("gameExit", error);
                 report(Log.WARN, "Game low latency exit bindings unavailable", error);
             }
+        }
+
+        /**
+         * When a headset is first paired, OplusLeAudioPhonePolicyExt.oplusInitProfilePriorities allows LE Audio only if
+         * auto-connect profiles are supported or the headset is an OPPO dual-mode one, so other LE Audio headsets end
+         * up with LE Audio forbidden. With the LE-only option on, pass auto-connect as supported for headsets that
+         * advertise LE Audio and are not dual-mode: the firmware then allows LE Audio and volume control and, in its
+         * own non-coexistence branch, forbids HFP and A2DP, so the headset uses LE Audio (LC3) only. The firmware only
+         * initialises unset policies, so this takes effect when a headset is paired again.
+         */
+        synchronized void installLeOnlyHook(Object adm) {
+            if (leOnlyHookInstalled) {
+                return;
+            }
+            try {
+                Object extension = admExtension.get(adm);
+                if (extension == null) {
+                    return;
+                }
+                ClassLoader loader = extension.getClass().getClassLoader();
+                Method init = method(load(loader, LE_AUDIO_POLICY_EXT), "oplusInitProfilePriorities", boolean.class,
+                        BluetoothDevice.class, ParcelUuid[].class);
+                Class<?> dualMode = load(loader, DUAL_MODE_MANAGER);
+                Field dualInstance = field(dualMode, "sInstance");
+                Method supportDual = method(dualMode, "isSupportDualConnection", BluetoothDevice.class);
+                install(init, chain -> {
+                    BluetoothDevice device = (BluetoothDevice) chain.getArg(1);
+                    ParcelUuid[] uuids = (ParcelUuid[]) chain.getArg(2);
+                    if ((boolean) chain.getArg(0) || !leOnlyEnabled() || device == null || uuids == null
+                            || !Arrays.asList(uuids).contains(LE_AUDIO_UUID)) {
+                        return chain.proceed();
+                    }
+                    Object dual = dualInstance.get(null);
+                    if (dual != null && flag(supportDual, dual, device)) {
+                        return chain.proceed();
+                    }
+                    String address = device.getAddress();
+                    leOnlyDecision = "Allowed LE Audio only for " + address.substring(address.length() - 5) + " ("
+                            + device.getName() + ")";
+                    report(Log.INFO, leOnlyDecision);
+                    return chain.proceed(new Object[] {true, device, uuids});
+                });
+                leOnlyHookInstalled = true;
+                feature("leOnly", null);
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
+                leOnlyHookInstalled = true;
+                feature("leOnly", error);
+                report(Log.WARN, "LE-only pairing bindings unavailable", error);
+            }
+        }
+
+        /**
+         * Outside ultra game mode, ColorOS picks classic audio for dual-mode earbuds wherever it chooses between LE
+         * Audio and classic audio: when LE Audio connects (oplusHandleLeaConnected), when another device's ACL drops
+         * (trySetLeAudioActiveDeviceWhenDualModeNeeded) and when the earbuds' other connection is released or another
+         * app asks (needLeaActive). Each gate first checks isDualConnectionNeeded for the device it is about to choose
+         * and then isUltraGameMode. While X4 routing is enabled, answer isUltraGameMode as true inside these gates when
+         * that check was for X4, so the firmware takes its own LE Audio branch with its SCO, CIS and wear checks
+         * instead of activating A2DP first and leaving Encore to route X4 back.
+         */
+        synchronized void installConnectLeHooks(Object adm) {
+            if (connectLeHooksInstalled) {
+                return;
+            }
+            try {
+                Object extension = admExtension.get(adm);
+                if (extension == null) {
+                    return;
+                }
+                ClassLoader loader = extension.getClass().getClassLoader();
+                Class<?> admExt = load(loader, ADM_EXT);
+                Class<?> dualMode = load(loader, DUAL_MODE_MANAGER);
+                List<Method> gates = List.of(
+                        method(admExt, "oplusHandleLeaConnected", BluetoothDevice.class),
+                        method(admExt, "trySetLeAudioActiveDeviceWhenDualModeNeeded", load(loader, WEAR_CHECK_TYPE),
+                                String.class),
+                        method(dualMode, "needLeaActive", BluetoothDevice.class));
+                Method needed = method(dualMode, "isDualConnectionNeeded", BluetoothDevice.class);
+                Method ultraGameMode = method(load(loader, LOW_LATENCY_SERVICE), "isUltraGameMode");
+                List<HookHandle> handles = new ArrayList<>();
+                try {
+                    for (Method gate : gates) {
+                        String name = gate.getName();
+                        handles.add(install(gate, chain -> {
+                            if (!routingEnabled()) {
+                                return chain.proceed();
+                            }
+                            String outer = leGate.get();
+                            leGate.set(name);
+                            leGateX4.remove();
+                            try {
+                                return chain.proceed();
+                            } finally {
+                                if (outer == null) {
+                                    leGate.remove();
+                                } else {
+                                    leGate.set(outer);
+                                }
+                                leGateX4.remove();
+                            }
+                        }));
+                    }
+                    handles.add(install(needed, chain -> {
+                        Object result = chain.proceed();
+                        if (leGate.get() != null) {
+                            leGateX4.set(isX4((BluetoothDevice) chain.getArg(0)));
+                        }
+                        return result;
+                    }));
+                    handles.add(install(ultraGameMode, chain -> {
+                        Object result = chain.proceed();
+                        String gate = leGate.get();
+                        if (gate != null && Boolean.TRUE.equals(leGateX4.get()) && !Boolean.TRUE.equals(result)
+                                && routingEnabled()) {
+                            noteConnectLe("Chose LE Audio for X4 in " + gate);
+                            return true;
+                        }
+                        return result;
+                    }));
+                } catch (RuntimeException | LinkageError error) {
+                    release(handles);
+                    throw error;
+                }
+                for (Method gate : gates) {
+                    deoptimize(gate);
+                }
+                connectLeHooksInstalled = true;
+                feature("connectLe", null);
+                connectLeDecision = "Watching LE Audio selection";
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
+                connectLeHooksInstalled = true;
+                feature("connectLe", error);
+                connectLeDecision = "LE Audio selection bindings unavailable";
+                report(Log.WARN, connectLeDecision, error);
+            }
+        }
+
+        /** needLeaActive is also a binder call other apps make; report a repeated decision at most every 10 s. */
+        private void noteConnectLe(String decision) {
+            long now = SystemClock.elapsedRealtime();
+            if (!decision.equals(connectLeDecision) || now - connectLeReportedAt > 10000) {
+                connectLeDecision = decision;
+                connectLeReportedAt = now;
+                report(Log.INFO, decision);
+            }
+        }
+
+        private boolean leOnlyEnabled() {
+            return routeSettings != null && routeSettings.getBoolean(RouteSettings.LE_ONLY_THIRD_PARTY, false);
         }
 
         /** Refuses the low latency state machine's LE Audio removal for X4 right after leaving game low latency. */
@@ -1132,6 +1519,7 @@ public final class EncoreModule extends XposedModule {
                 gameVndDecision = prepareHandler == null ? "Requested WALT for active X4 route"
                         : "Requested WALT before X4 LE routing";
                 report(Log.INFO, gameVndDecision);
+                applyGameCodecConfig(true);
                 notifyEarbudWalt(a2dp, classic);
             } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
                 gameVndClassic = null;
@@ -1183,6 +1571,12 @@ public final class EncoreModule extends XposedModule {
                 gameVndClassic = null;
                 gameVndLead = null;
                 gameVndDecision = "Released X4 WALT request";
+                if (systemGame) {
+                    gameCodecApplied = false;
+                    gameCodecDecision = "Left to system game mode";
+                } else {
+                    applyGameCodecConfig(false);
+                }
                 if (gameVndRemote != null) {
                     try {
                         gameVnd.sendEarbudMode(gameVndRemote, systemWalt);
@@ -1197,6 +1591,49 @@ public final class EncoreModule extends XposedModule {
             } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
                 gameVndDecision = "Could not release WALT";
                 report(Log.WARN, gameVndDecision, error);
+            }
+        }
+
+        /**
+         * The platform half of ColorOS game low latency, as OplusBluetoothLeaLowLatency.setLeAudioCodecConfig does it
+         * on Qualcomm: broadcasts the LC3 codec config to the Qualcomm Bluetooth stack (GCP_TX for game, MEDIA_TX
+         * otherwise) and tells the audio HAL the game mode, 2 with WALT and 0 when released. Releasing only undoes a
+         * config Encore applied.
+         */
+        private void applyGameCodecConfig(boolean game) {
+            if (!game && !gameCodecApplied) {
+                return;
+            }
+            try {
+                Context context = (Context) adapterInstance.get(null);
+                if (context == null) {
+                    gameCodecDecision = "Adapter service unavailable";
+                    return;
+                }
+                Intent intent = new Intent(QTI_UPDATE_CODEC_CONFIG)
+                        .putExtra("qti.bluetooth.extra.CODEC_ID", "LC3")
+                        .putExtra("qti.bluetooth.extra.CODEC_CONFIG", game ? "GCP_TX" : "MEDIA_TX")
+                        .putExtra("qti.bluetooth.extra.CHANNEL_MODE", "STEREO");
+                context.sendBroadcastAsUser(intent, allUsers());
+                AudioManager audio = context.getSystemService(AudioManager.class);
+                if (audio != null) {
+                    audio.setParameters(game ? "AudioGameMode=2" : "AudioGameMode=0");
+                }
+                gameCodecApplied = game;
+                gameCodecDecision = game ? "GCP_TX, AudioGameMode=2" : "MEDIA_TX, AudioGameMode=0";
+                report(Log.INFO, "Game_Vnd codec config: " + gameCodecDecision);
+            } catch (ReflectiveOperationException | RuntimeException error) {
+                gameCodecDecision = "Could not apply codec config";
+                report(Log.WARN, gameCodecDecision, error);
+            }
+        }
+
+        /** UserHandle.ALL is hidden; the Bluetooth process can read it, otherwise fall back to its own user. */
+        private UserHandle allUsers() {
+            try {
+                return (UserHandle) UserHandle.class.getField("ALL").get(null);
+            } catch (ReflectiveOperationException | RuntimeException error) {
+                return android.os.Process.myUserHandle();
             }
         }
 
@@ -1741,7 +2178,7 @@ public final class EncoreModule extends XposedModule {
 
         VendorBindings(ClassLoader loader) throws ReflectiveOperationException {
             Class<?> dual = RouteHooks.load(loader, DUAL_MODE_MANAGER);
-            Class<?> adm = RouteHooks.load(loader, "com.oplus.bluetooth.btservice.OplusActiveDeviceManagerExtImpl");
+            Class<?> adm = RouteHooks.load(loader, ADM_EXT);
             wiredOutput = RouteHooks.field(adm, "mOplusHasAddedWiredDevice");
             dualInstance = RouteHooks.field(dual, "sInstance");
             dualNeeded = RouteHooks.method(dual, "isDualConnectionNeeded", BluetoothDevice.class);
