@@ -5,6 +5,7 @@ import android.bluetooth.BluetoothProfile;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.os.Build;
 import android.os.Handler;
@@ -42,7 +43,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 public final class EncoreModule extends XposedModule {
     private static final String TAG = "Encore";
-    private static final String VERSION = "0.8.0";
+    private static final String VERSION = "0.8.1";
     private static final int EVENT_LIMIT = RouteSettings.DEBUG_BUILD ? 400 : 80;
     private static final long FALLBACK_WINDOW_MS = 10000;
     private static final String BLUETOOTH_PACKAGE = RouteSettings.BLUETOOTH_PACKAGE;
@@ -62,6 +63,12 @@ public final class EncoreModule extends XposedModule {
     private static final long HFP_RETRY_WINDOW_MS = 8000;
     private static final long DIRECT_ROUTE_WAIT_MS = 5000;
     private static final long LOW_LATENCY_EXIT_SETTLE_MS = 2000;
+    private static final long CALL_END_SETTLE_MS = 1000;
+    private static final long CALL_ROUTE_RETRY_MS = 1000;
+    private static final long CALL_LE_WAIT_MS = 10000;
+    private static final long CALL_GROUP_WAIT_MS = 3000;
+    private static final long CALL_GROUP_POLL_MS = 200;
+    private static final long CALL_ROUTE_VERIFY_MS = 2000;
     private static final long GAME_EXIT_KEEP_LE_MS = 3000;
     private static final long WALT_PREPARE_TIMEOUT_MS = 12000;
     private static final int USER_DISCONNECT_REASON = 1111;
@@ -121,6 +128,7 @@ public final class EncoreModule extends XposedModule {
                     route.installGameExitHook(adm);
                     route.installLeOnlyHook(adm);
                     route.installConnectLeHooks(adm);
+                    route.watchAudioMode(adm);
                     if (RouteSettings.DEBUG_BUILD) {
                         route.installDebugTraces(adm);
                     }
@@ -166,6 +174,9 @@ public final class EncoreModule extends XposedModule {
                         route.clearHfpRetry(device);
                         route.onA2dpDisconnected(device);
                     }
+                    if (profile == BluetoothProfile.HEADSET && state == BluetoothProfile.STATE_DISCONNECTED) {
+                        route.onHfpDisconnected(device);
+                    }
                     if ((profile == BluetoothProfile.LE_AUDIO && state == BluetoothProfile.STATE_CONNECTED)
                             || (profile == BluetoothProfile.HEADSET
                                     && state == BluetoothProfile.STATE_DISCONNECTED
@@ -183,7 +194,11 @@ public final class EncoreModule extends XposedModule {
                     return result;
                 }));
                 handles.add(install(route.hfpSetActive, chain -> {
-                    route.noteHfpActivation((BluetoothDevice) chain.getArg(0));
+                    BluetoothDevice device = (BluetoothDevice) chain.getArg(0);
+                    route.noteHfpActivation(device);
+                    if (route.deferCallHfp(chain.getThisObject(), device)) {
+                        return false;
+                    }
                     return chain.proceed();
                 }));
                 handles.add(install(route.connectLeNative, chain -> {
@@ -356,6 +371,8 @@ public final class EncoreModule extends XposedModule {
 
     private record DeferredA2dp(Object adm, Handler handler, Object a2dp, BluetoothDevice device) {}
 
+    private record DeferredHfp(Object adm, Handler handler, Object headset, BluetoothDevice device) {}
+
     private final class RouteHooks {
         final Method profileActiveChanged;
         final Method profileConnectionChanged;
@@ -395,6 +412,7 @@ public final class EncoreModule extends XposedModule {
         private final Method leGroup;
         private final Method leLead;
         private final Method leStreamAvailable;
+        private final Method leGroupDevices;
         private final Method propertyBoolean;
         private final Method leSetInGameNative;
         private final Field leNativeInterface;
@@ -409,6 +427,12 @@ public final class EncoreModule extends XposedModule {
         private final ThreadLocal<Boolean> whitelistAppsChanged = new ThreadLocal<>();
         private volatile boolean whitelistHooksInstalled;
         private volatile String whitelistDecision = "Waiting for dual-mode check";
+        private Object modeWatchAdm;
+        private AudioManager modeWatchAudio;
+        private AudioManager.OnModeChangedListener modeWatch;
+        private final AtomicReference<DeferredHfp> deferredHfp = new AtomicReference<>();
+        private BluetoothDevice hfpHeldOnce;
+        private volatile long callLeadSeenAt;
         private final Object queueLock = new Object();
         private Handler queuedHandler;
         private Handler routeHandler;
@@ -513,6 +537,7 @@ public final class EncoreModule extends XposedModule {
             leGroup = method(le, "getGroupId", BluetoothDevice.class);
             leLead = method(le, "getLeadDevice", BluetoothDevice.class);
             leStreamAvailable = method(le, "isGroupAvailableForStream", int.class);
+            leGroupDevices = method(le, "getGroupDevices", int.class);
             propertyBoolean = method(properties, "getBoolean", String.class, boolean.class);
             adapterInstance = field(adapterType, "sAdapterService");
             bondedDevices = method(adapterType, "getBondedDevices");
@@ -1351,6 +1376,10 @@ public final class EncoreModule extends XposedModule {
                         if (deferred != null) {
                             Handler.createAsync(deferred.handler().getLooper()).post(() -> finishDirectRoute(deferred));
                         }
+                        DeferredHfp held = deferredHfp.get();
+                        if (held != null) {
+                            Handler.createAsync(held.handler().getLooper()).post(() -> finishCallHfpWait(held));
+                        }
                     }
                 });
             }
@@ -1725,6 +1754,46 @@ public final class EncoreModule extends XposedModule {
             }
         }
 
+        /**
+         * A route check that runs during a call stops at "Audio mode is not normal", and when X4's LE Audio connects
+         * mid-call the firmware's own LE selection skips it because SCO is busy. None of the events that queue a
+         * route check fire when the call ends, so X4 would stay on A2DP. Recheck once the call has ended; Telecom
+         * restores MODE_NORMAL just before HFP tears SCO down, so wait for that to finish before checking.
+         */
+        synchronized void watchAudioMode(Object adm) {
+            if (adm == modeWatchAdm) {
+                return;
+            }
+            try {
+                AudioManager audio = (AudioManager) audioManager.get(adm);
+                Handler currentHandler = (Handler) handler.get(adm);
+                if (audio == null || currentHandler == null) {
+                    report(Log.WARN, "Audio mode watch unavailable: active device manager not ready");
+                    return;
+                }
+                if (modeWatch != null && modeWatchAudio != null) {
+                    try {
+                        modeWatchAudio.removeOnModeChangedListener(modeWatch);
+                    } catch (RuntimeException ignored) {
+                        // The previous listener belonged to a stopped manager; nothing else to release.
+                    }
+                }
+                AudioManager.OnModeChangedListener listener = mode -> {
+                    if (mode != AudioManager.MODE_NORMAL || !routingEnabled()) {
+                        return;
+                    }
+                    report(Log.INFO, "Audio mode returned to normal; rechecking X4 route");
+                    currentHandler.postDelayed(() -> schedule(adm), CALL_END_SETTLE_MS);
+                };
+                audio.addOnModeChangedListener(currentHandler::post, listener);
+                modeWatchAdm = adm;
+                modeWatchAudio = audio;
+                modeWatch = listener;
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
+                report(Log.WARN, "Audio mode watch unavailable", error);
+            }
+        }
+
         void schedule(Object adm) {
             if (adm == null || !routingEnabled()) {
                 return;
@@ -1868,6 +1937,11 @@ public final class EncoreModule extends XposedModule {
                     decision("Waiting for A2DP and LE Audio services");
                     return;
                 }
+                AudioManager audio = (AudioManager) audioManager.get(adm);
+                if (audio != null && audio.getMode() == AudioManager.MODE_IN_CALL) {
+                    routeCallToLe(adm, currentHandler, adapterService, le);
+                    return;
+                }
                 BluetoothDevice classic = (BluetoothDevice) a2dpActive.invoke(a2dp);
                 DeferredA2dp direct = deferredA2dp.get();
                 boolean selectingDirect = classic == null && direct != null
@@ -1975,6 +2049,192 @@ public final class EncoreModule extends XposedModule {
                 lastFailure = error + " cause=" + error.getCause();
                 report(Log.WARN, "X4 route check failed", error);
             }
+        }
+
+        /**
+         * When X4 connects during a phone call, HFP usually becomes active first and takes the call over SCO, and
+         * ColorOS then keeps the call there because the earbuds are occupied. Moving a call off SCO later makes the
+         * earbuds drop out or play in one ear only, so hold X4's HFP activation instead (deferCallHfp) while its LE
+         * Audio connects, then route the call straight to LE Audio here, the way Telecom moves it from the earpiece
+         * when LE Audio is up first. Calls already on HFP, on another device, the earpiece or the speaker are left
+         * alone, and so are VoIP calls (MODE_IN_COMMUNICATION), whose apps choose their own route.
+         */
+        private void routeCallToLe(Object adm, Handler currentHandler, Object adapterService, Object le)
+                throws ReflectiveOperationException {
+            DeferredHfp held = deferredHfp.get();
+            if (held == null || held.adm() != adm) {
+                decision("No held X4 call route");
+                return;
+            }
+            if (leActive.invoke(adm) != null || !((Set<?>) hearingAids.invoke(adm)).isEmpty()
+                    || flag(broadcasting, adm)) {
+                decision("An LE Audio, hearing aid or broadcast route is active");
+                return;
+            }
+            Object extension = admExtension.get(adm);
+            if (extension == null || vendorBindings(extension).wiredOutput.getBoolean(extension)) {
+                decision("Wired output is active or cannot be checked");
+                return;
+            }
+            BluetoothDevice lead = findConnectedLead(le, held.device());
+            if (lead == null) {
+                currentHandler.postDelayed(() -> {
+                    if (deferredHfp.get() == held) {
+                        schedule(adm);
+                    }
+                }, CALL_ROUTE_RETRY_MS);
+                decision("Waiting for a stream-ready X4 LE Audio group for the call");
+                return;
+            }
+            int group = (int) leGroup.invoke(le, lead);
+            long now = SystemClock.elapsedRealtime();
+            if (callLeadSeenAt == 0) {
+                callLeadSeenAt = now;
+            }
+            int missing = missingGroupMembers(le, group);
+            if (missing > 0 && now - callLeadSeenAt < CALL_GROUP_WAIT_MS) {
+                currentHandler.postDelayed(() -> {
+                    if (deferredHfp.get() == held) {
+                        schedule(adm);
+                    }
+                }, CALL_GROUP_POLL_MS);
+                decision("Waiting for the other X4 earbud on LE Audio");
+                return;
+            }
+            boolean accepted = routingEnabled() && flag(setLeActive, adm, lead, false);
+            decision("Routed the call on X4 to LE Audio group " + group + " (" + missing
+                    + " earbud(s) not connected), accepted=" + accepted);
+            if (accepted && deferredHfp.compareAndSet(held, null)) {
+                AudioManager audio = (AudioManager) audioManager.get(adm);
+                currentHandler.postDelayed(() -> reportCallRoute(audio), CALL_ROUTE_VERIFY_MS);
+            }
+        }
+
+        /**
+         * Refuses to make X4 the HFP device during a phone call while its LE Audio is connecting or expected, so the
+         * call never starts on SCO; routeCallToLe then routes it to LE Audio once both earbuds are connected, or
+         * CALL_GROUP_WAIT_MS after the first one when only one is in use. Each HFP connection is held once, for at
+         * most CALL_LE_WAIT_MS, after which HFP is activated so the call is not left without the earbuds.
+         */
+        boolean deferCallHfp(Object headset, BluetoothDevice device) {
+            if (device == null || !routingEnabled() || !TARGET_NAME.equals(device.getName())) {
+                return false;
+            }
+            try {
+                Object adapterService = adapterInstance.get(null);
+                Object adm = adapterService == null ? null : adapterAdm.get(adapterService);
+                if (adm == null) {
+                    return false;
+                }
+                AudioManager audio = (AudioManager) audioManager.get(adm);
+                if (audio == null || audio.getMode() != AudioManager.MODE_IN_CALL) {
+                    return false;
+                }
+                synchronized (queueLock) {
+                    DeferredHfp existing = deferredHfp.get();
+                    if (existing != null) {
+                        return existing.device().equals(device);
+                    }
+                    if (device.equals(hfpHeldOnce)) {
+                        return false;
+                    }
+                    Object le = service(leService, adapterService);
+                    if (le == null || (int) leActiveGroup.invoke(le) != INVALID_GROUP
+                            || !leExpected(adm, le, device)) {
+                        return false;
+                    }
+                    Handler current = (Handler) handler.get(adm);
+                    if (current == null) {
+                        return false;
+                    }
+                    DeferredHfp request = new DeferredHfp(adm, current, headset, device);
+                    if (!current.postDelayed(() -> finishCallHfpWait(request), CALL_LE_WAIT_MS)) {
+                        return false;
+                    }
+                    deferredHfp.set(request);
+                    hfpHeldOnce = device;
+                    callLeadSeenAt = 0;
+                }
+                decision("Held X4 HFP during the call while LE Audio connects");
+                schedule(adm);
+                return true;
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
+                lastFailure = error + " cause=" + error.getCause();
+                report(Log.WARN, "Could not hold X4 HFP for LE Audio", error);
+                return false;
+            }
+        }
+
+        /**
+         * A call stream is configured for the earbuds connected when the group is activated; an earbud that connects
+         * a moment later does not join it, so the call plays in one ear. Counts the group members not yet connected.
+         */
+        private int missingGroupMembers(Object le, int group) throws ReflectiveOperationException {
+            int missing = 0;
+            for (Object item : (List<?>) leGroupDevices.invoke(le, group)) {
+                if (item instanceof BluetoothDevice member
+                        && (int) leConnectionState.invoke(le, member) != BluetoothProfile.STATE_CONNECTED) {
+                    missing++;
+                }
+            }
+            return missing;
+        }
+
+        private boolean leExpected(Object adm, Object le, BluetoothDevice device) throws ReflectiveOperationException {
+            int state = (int) leConnectionState.invoke(le, device);
+            if (state == BluetoothProfile.STATE_CONNECTING || state == BluetoothProfile.STATE_CONNECTED) {
+                return true;
+            }
+            Object extension = admExtension.get(adm);
+            if (extension == null) {
+                return false;
+            }
+            VendorBindings bindings = vendorBindings(extension);
+            Object dual = bindings.dualInstance.get(null);
+            return dual != null && flag(bindings.dualNeeded, dual, device);
+        }
+
+        /** Ends an HFP hold: if LE Audio did not take X4 in time, activate HFP so calls keep reaching the earbuds. */
+        private void finishCallHfpWait(DeferredHfp request) {
+            if (!deferredHfp.compareAndSet(request, null)) {
+                return;
+            }
+            try {
+                Object le = service(leService, adapter.get(request.adm()));
+                if (le != null && (int) leActiveGroup.invoke(le) != INVALID_GROUP) {
+                    decision("LE Audio active at the end of the X4 HFP hold");
+                    return;
+                }
+                if ((int) headsetConnectionState.invoke(request.headset(), request.device())
+                        != BluetoothProfile.STATE_CONNECTED) {
+                    decision("X4 HFP disconnected during the hold");
+                    return;
+                }
+                decision("X4 LE Audio was not ready; released HFP, accepted="
+                        + flag(hfpSetActive, request.headset(), request.device()));
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
+                lastFailure = error + " cause=" + error.getCause();
+                report(Log.WARN, "Could not release X4 HFP", error);
+            }
+        }
+
+        void onHfpDisconnected(BluetoothDevice device) {
+            synchronized (queueLock) {
+                if (device != null && device.equals(hfpHeldOnce)) {
+                    hfpHeldOnce = null;
+                    DeferredHfp held = deferredHfp.get();
+                    if (held != null && held.device().equals(device)) {
+                        deferredHfp.compareAndSet(held, null);
+                    }
+                }
+            }
+        }
+
+        /** Diagnostic: where the call actually plays after it was routed to LE Audio. */
+        private void reportCallRoute(AudioManager audio) {
+            AudioDeviceInfo device = audio.getCommunicationDevice();
+            report(Log.INFO, "Call communication device after LE Audio routing: "
+                    + (device == null ? "none" : "type=" + device.getType() + " " + device.getProductName()));
         }
 
         private void decision(String message) {

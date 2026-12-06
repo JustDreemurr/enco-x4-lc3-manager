@@ -31,6 +31,7 @@ ColorOS 平时让 Enco X4 走经典蓝牙（LHDC / AAC），只有白名单游�
 - 连接时直接走 LE Audio，省去「先 LHDC、再切 LC3」的短暂切换
 - 摘下再戴回、自动恢复播放时保持 LE Audio，避免被切回 LHDC
 - 进出系统白名单游戏时保持 LE Audio，退出游戏不会切回 LHDC
+- 通话中连上 X4 时，通话直接走 LE Audio（双耳），不经过 HFP；挂断后自动回到 LE Audio
 - 一键重连 X4、重启作用域，改完设置不用进系统蓝牙页
 
 ### 📊 实时链路
@@ -208,6 +209,8 @@ Game_Vnd 把重传次数从 5 降到 3，信号差时更容易丢包。关闭后
 - **第三方 LE Audio 耳机（实验性）**：耳机首次配对时，`OplusLeAudioPhonePolicyExt.oplusInitProfilePriorities` 只在支持自动连接或耳机是 OPPO 双模耳机时允许 LE Audio，其他 LE Audio 耳机的 LE Audio 会被禁用。开启后，对声明了 LE Audio 服务（`184E`）且不是双模耳机的设备，模块把这次调用的自动连接参数改为真。固件随后允许 LE Audio 和音量控制，并在自带的「非共存设备」分支里禁用 HFP 和 A2DP，耳机只用 LC3 连接，没有 LHDC、AAC 回退，通话也走 LE Audio。固件只初始化未设置过的连接策略，已配对的耳机需要取消配对后重新配对。耳机本身必须支持 LE Audio 单播，部分耳机还要在自家 App 里打开 LE Audio。关闭开关不会改回已配对耳机的策略，重新配对即可恢复经典蓝牙。
 - **A2DP 激活**：ColorOS 在游戏低延迟状态下会拒绝为需要双连接的耳机激活 A2DP（`OplusA2dpServiceExtImpl.oplusSetActiveBefore`）。Encore 不开游戏态，所以在 X4 是活动 LE Audio 设备时，由模块拒绝 `A2dpService.setActiveDevice(X4)`，覆盖佩戴检测的 AVRCP / A2DP 消息和低延迟状态机等入口。
 - **连接时直接选 LE Audio**：LE Audio 连上、其他设备断开、耳机另一路连接释放时，ColorOS 分别在 `oplusHandleLeaConnected`、`trySetLeAudioActiveDeviceWhenDualModeNeeded`、`needLeaActive` 中为双模耳机选路，非游戏态时都选经典蓝牙。路由接管开启时，模块只在这三处、且候选设备是 X4 时让 `isUltraGameMode()` 返回真，系统直接让 X4 走 LE Audio，不再先激活 A2DP 再切回。耳机的 SCO / CIS 被占用和佩戴检查仍由系统处理。
+- **通话中连接**：通话中连上 X4 时，HFP 通常先成为活动设备并通过 SCO 接走通话，系统随后因耳机被占用不再切 LE Audio；通话在 SCO 上时再迁到 LE Audio 会导致耳机断连或单耳出声。路由接管开启时，在电话通话（`MODE_IN_CALL`）中、X4 的 LE Audio 正在连接或需要双连接时，模块拒绝把 X4 设为 HFP 活动设备（`HeadsetService.setActiveDevice`），等同一组两只耳机都连上（只连上一只时最多再等 3 秒）后直接激活 LE Audio，Telecom 把通话从听筒切到 LE Audio。10 秒内 LE Audio 未就绪时放行 HFP。VoIP 通话（`MODE_IN_COMMUNICATION`）和不在 X4 上的通话不受影响。
+- **挂断后恢复**：通话中路由检查会因音频模式不是 `MODE_NORMAL` 而暂停。模块监听音频模式，通话结束约 1 秒（等 SCO 拆除）后重新检查，X4 回到 LE Audio。
 - **Game_Vnd**：调用固件的 WALT 入口（`setGameMode(false, true)`），并通过 Smart Audio 接口通知耳机侧。同时按高通平台的做法广播 LC3 `GCP_TX` 编码配置，并设置 `AudioGameMode=2`。关闭时请求恢复两端状态，系统不在游戏态时恢复为 `MEDIA_TX` 和 `AudioGameMode=0`。
 - **场景**：「按播放内容切换」改的是蓝牙原生库读取的 `persist.sys.bt.coexist_optimization`；「固定为 Game」拦截 `LeAudioNativeInterface.setInGame`。
 
